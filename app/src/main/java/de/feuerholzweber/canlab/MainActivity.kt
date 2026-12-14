@@ -438,9 +438,12 @@ class MainActivity : Activity() {
         btns.addView(Button(this).apply { text = "Ausführen"; setOnClickListener { runOne() } })
         btns.addView(Button(this).apply { text = "Int-Bereich scannen"; setOnClickListener { runScan() } })
         btns.addView(Button(this).apply { text = "26: Standard-Schlüssel"; setOnClickListener { runKeys26() } })
-        btns.addView(Button(this).apply { text = "Radio-Software exportieren"; setOnClickListener { exportRadio() } })
-        btns.addView(Button(this).apply { text = "Export hochladen"; setOnClickListener { uploadExport() } })
         col.addView(btns)
+        val btns2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btns2.addView(Button(this).apply { text = "Logs hochladen"; setOnClickListener { uploadLogs() } })
+        btns2.addView(Button(this).apply { text = "Radio-Software exportieren"; setOnClickListener { exportRadio() } })
+        btns2.addView(Button(this).apply { text = "Export hochladen"; setOnClickListener { uploadExport() } })
+        col.addView(btns2)
 
         exOut = mono(14f).apply { setTextIsSelectable(true) }
         col.addView(ScrollView(this).apply { addView(exOut) }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
@@ -598,17 +601,72 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this)
             .setTitle("Export hochladen")
             .setMessage("${f.name}\n$mb MB über die SIM-Karte hochladen?\n\nZiel: GitHub-Repo q7-canlab als Entwurf (nur für dich sichtbar).")
-            .setPositiveButton("Hochladen") { _, _ -> doUpload(f, token) }
+            .setPositiveButton("Hochladen") { _, _ -> doUpload(f, token, "export", "Radio-Export") }
             .setNegativeButton("Abbrechen", null)
             .show()
     }
 
-    private fun doUpload(f: File, token: String) {
+    /**
+     * Packt alle Logs in eine ZIP und lädt sie hoch:
+     * - CAN-Datenlogger der Radio-Firmware (Code 0129 → Save): /storage/emulated/0/TsCarInfo/CanData*.txt
+     * - eigene Logger-CSVs und Scans aus Download/Q7CanLab
+     */
+    private fun uploadLogs() {
+        hideKeyboard()
+        val token = prefs.getString("ghToken", "") ?: ""
+        if (token.isBlank()) { askToken(tokenHelp) { uploadLogs() }; return }
+        exOut.text = "Sammle Logs …"
+        bg.post {
+            val files = ArrayList<Pair<File, String>>()
+            File("/storage/emulated/0/TsCarInfo").listFiles()
+                ?.filter { it.isFile && it.name.startsWith("CanData") && it.name.endsWith(".txt") }
+                ?.forEach { files += it to "TsCarInfo/${it.name}" }
+            LogStore.pickDir(this).listFiles()
+                ?.filter { it.isFile && (it.name.endsWith(".csv") || it.name.endsWith(".txt")) }
+                ?.forEach { files += it to "Q7CanLab/${it.name}" }
+            if (files.isEmpty()) {
+                ui.post { exOut.text = "Keine Logs gefunden.\n\nCAN-Datenlogger: Einstellungen → HMI antippen → 0129 → Receive → … → Save.\nDanach nochmal „Logs hochladen“." }
+                return@post
+            }
+            val list = StringBuilder("Gefundene Logs:\n")
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.GERMANY).format(Date())
+            val zipFile = File(cacheDir, "logs_$stamp.zip")
+            try {
+                ZipOutputStream(BufferedOutputStream(FileOutputStream(zipFile))).use { zip ->
+                    for ((f, name) in files) {
+                        try {
+                            zip.putNextEntry(ZipEntry(name))
+                            f.inputStream().use { it.copyTo(zip) }
+                            zip.closeEntry()
+                            list.append("✓ $name (${f.length() / 1024} kB)\n")
+                        } catch (e: Exception) {
+                            list.append("✗ $name: $e\n")
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                ui.post { exOut.text = "ZIP fehlgeschlagen: $e" }
+                return@post
+            }
+            val kb = zipFile.length() / 1024
+            ui.post {
+                exOut.text = list.toString()
+                AlertDialog.Builder(this)
+                    .setTitle("Logs hochladen")
+                    .setMessage("${files.size} Dateien, $kb kB gepackt.\nAls Entwurf ins GitHub-Repo hochladen (nur für dich sichtbar)?")
+                    .setPositiveButton("Hochladen") { _, _ -> doUpload(zipFile, token, "logs", "Logs") }
+                    .setNegativeButton("Abbrechen", null)
+                    .show()
+            }
+        }
+    }
+
+    private fun doUpload(f: File, token: String, tagPrefix: String, title: String) {
         exOut.text = "Lade hoch …"
         Thread {
             var lastPct = -1
             try {
-                val name = Uploader.upload(f, token) { done, total ->
+                val name = Uploader.upload(f, token, tagPrefix, title) { done, total ->
                     val pct = if (total > 0) (done * 100 / total).toInt() else 0
                     if (pct != lastPct) {
                         lastPct = pct
@@ -620,7 +678,7 @@ class MainActivity : Activity() {
                 ui.post {
                     exOut.text = "Upload fehlgeschlagen: ${e.message}"
                     if (e.code == 401 || e.code == 403 || e.code == 404)
-                        askToken("Der Token hat keine Schreibrechte (HTTP ${e.code}).\n\n$tokenHelp") { uploadExport() }
+                        askToken("Der Token hat keine Schreibrechte (HTTP ${e.code}).\n\n$tokenHelp") { doUpload(f, prefs.getString("ghToken", "") ?: "", tagPrefix, title) }
                 }
             } catch (e: Exception) {
                 ui.post { exOut.text = "Upload fehlgeschlagen: ${e.message ?: e}\n\nHat das Radio Internet?" }

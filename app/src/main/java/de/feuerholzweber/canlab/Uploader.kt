@@ -16,9 +16,15 @@ object Uploader {
         (if (c.responseCode in 200..299) c.inputStream else c.errorStream)?.bufferedReader()?.use { it.readText() } ?: ""
     } catch (e: Exception) { "" }
 
-    fun upload(file: File, token: String, progress: (Long, Long) -> Unit): String {
+    fun upload(
+        file: File,
+        token: String,
+        tagPrefix: String = "export",
+        title: String = "Radio-Export",
+        progress: (Long, Long) -> Unit
+    ): String {
         if (token.isBlank()) throw Updater.HttpError(401, "Kein Token eingetragen")
-        val stamp = file.nameWithoutExtension.substringAfter("radio_export_", file.nameWithoutExtension)
+        val stamp = java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.GERMANY).format(java.util.Date())
 
         // 1) Entwurfs-Release anlegen
         val c = URL("https://api.github.com/repos/${Updater.REPO}/releases").openConnection() as HttpURLConnection
@@ -31,8 +37,8 @@ object Uploader {
         c.setRequestProperty("Authorization", "Bearer ${token.trim()}")
         c.setRequestProperty("Content-Type", "application/json")
         val body = JSONObject()
-            .put("tag_name", "export-$stamp")
-            .put("name", "Radio-Export $stamp")
+            .put("tag_name", "$tagPrefix-$stamp")
+            .put("name", "$title $stamp")
             .put("body", "Automatisch hochgeladen von Q7 CAN-Lab (Entwurf, nicht öffentlich).")
             .put("draft", true)
             .toString()
@@ -74,6 +80,6 @@ object Uploader {
         val uresp = readAll(u)
         u.disconnect()
         if (ucode != 201) throw Updater.HttpError(ucode, "Upload: HTTP $ucode ${uresp.take(200)}")
-        return "Radio-Export $stamp"
+        return "$title $stamp"
     }
 }

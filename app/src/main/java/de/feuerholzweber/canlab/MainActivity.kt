@@ -466,6 +466,7 @@ class MainActivity : Activity() {
         btns2.addView(Button(this).apply { text = "Radio-Software exportieren"; setOnClickListener { exportRadio() } })
         btns2.addView(Button(this).apply { text = "Export hochladen"; setOnClickListener { uploadExport() } })
         btns2.addView(Button(this).apply { text = "Phone Link senden"; setOnClickListener { exportPhoneLink() } })
+        btns2.addView(Button(this).apply { text = "PL-Konfig"; setOnClickListener { showCarletterProp() } })
         col.addView(btns2)
 
         exOut = mono(14f).apply { setTextIsSelectable(true) }
@@ -776,6 +777,36 @@ class MainActivity : Activity() {
                     .setNegativeButton("Abbrechen", null)
                     .show()
             }
+        }
+    }
+
+    /** Zeigt die Konfiguration von Phone Link (CarLetter) an – NUR LESEND. Speichert eine Kopie für „Logs hochladen“. */
+    private fun showCarletterProp() {
+        hideKeyboard()
+        exOut.text = "Lese Phone-Link-Konfiguration …"
+        bg.post {
+            val sb = StringBuilder()
+            for (path in listOf("/spd/etc/carletter.prop", "/system/etc/carletter.prop")) {
+                sb.append("===== $path =====\n")
+                val f = File(path)
+                var text: String? = null
+                if (f.exists() && f.canRead()) {
+                    text = try { f.readText() } catch (e: Exception) { null }
+                }
+                if (text == null) {
+                    // Fallback: mit Root lesen (nur cat, nichts wird verändert)
+                    text = try {
+                        val p = ProcessBuilder("su", "-c", "cat '$path'").redirectErrorStream(true).start()
+                        if (p.waitFor(15, java.util.concurrent.TimeUnit.SECONDS)) p.inputStream.bufferedReader().readText() else { p.destroy(); null }
+                    } catch (e: Exception) { null }
+                    if (text != null) sb.append("(mit Root gelesen)\n")
+                }
+                sb.append(if (text.isNullOrBlank()) "(nicht vorhanden oder nicht lesbar)\n" else text).append("\n")
+            }
+            val path = saveText("carletter_prop", sb.toString())
+            sb.append("\nGespeichert: ${path ?: "-"}  → wird mit „Logs hochladen“ mitgeschickt.")
+            val out = sb.toString()
+            ui.post { exOut.text = out }
         }
     }
 

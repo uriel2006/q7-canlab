@@ -37,6 +37,11 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import java.util.concurrent.atomic.AtomicBoolean
+import android.content.pm.ApplicationInfo
+import java.io.BufferedOutputStream
+import java.io.FileOutputStream
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -433,6 +438,7 @@ class MainActivity : Activity() {
         btns.addView(Button(this).apply { text = "Ausführen"; setOnClickListener { runOne() } })
         btns.addView(Button(this).apply { text = "Int-Bereich scannen"; setOnClickListener { runScan() } })
         btns.addView(Button(this).apply { text = "26: Standard-Schlüssel"; setOnClickListener { runKeys26() } })
+        btns.addView(Button(this).apply { text = "Radio-Software exportieren"; setOnClickListener { exportRadio() } })
         col.addView(btns)
 
         exOut = mono(14f).apply { setTextIsSelectable(true) }
@@ -483,6 +489,92 @@ class MainActivity : Activity() {
             val path = saveText("scan_${c}", sb.toString())
             sb.append("\nGespeichert: ${path ?: "(Speichern fehlgeschlagen)"}\n")
             ui.post { exOut.text = sb.toString() }
+        }
+    }
+
+    /** Kopiert Radio-Apps (com.ts.*, CarClient), CAN-Bibliotheken und build.prop in eine ZIP – nur lesend. */
+    private fun exportRadio() {
+        hideKeyboard()
+        exOut.text = "Exportiere Radio-Software … (kann 1–2 Minuten dauern)"
+        bg.post {
+            val log = StringBuilder()
+            var lastUi = 0L
+            fun show(force: Boolean = false) {
+                val now = SystemClock.elapsedRealtime()
+                if (force || now - lastUi > 500) {
+                    lastUi = now
+                    val t = log.toString()
+                    ui.post { exOut.text = t }
+                }
+            }
+            try {
+                val dir = LogStore.pickDir(this)
+                dir.mkdirs()
+                val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.GERMANY).format(Date())
+                val zipFile = File(dir, "radio_export_$stamp.zip")
+                var count = 0
+                ZipOutputStream(BufferedOutputStream(FileOutputStream(zipFile))).use { zip ->
+                    fun add(f: File, name: String) {
+                        if (!f.isFile || !f.canRead()) { log.append("– übersprungen: ${f.path}\n"); return }
+                        try {
+                            zip.putNextEntry(ZipEntry(name))
+                            f.inputStream().use { it.copyTo(zip) }
+                            zip.closeEntry()
+                            count++
+                            log.append("✓ $name  (${f.length() / 1024} kB)\n")
+                        } catch (e: Exception) {
+                            log.append("✗ $name: $e\n")
+                        }
+                        show()
+                    }
+
+                    log.append("== Apps ==\n")
+                    val apps = packageManager.getInstalledApplications(0).filter { a ->
+                        val p = a.packageName.lowercase(Locale.ROOT)
+                        p.startsWith("com.ts.") || p.contains("carclient") || p.contains("canbus") ||
+                                a.sourceDir.contains("CarClient", ignoreCase = true)
+                    }.sortedBy { it.packageName }
+                    for (a in apps) {
+                        val ver = try { packageManager.getPackageInfo(a.packageName, 0).versionName } catch (e: Exception) { "?" }
+                        val sys = (a.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                        log.append("# ${a.packageName}  v$ver  ${if (sys) "System" else "User"}  ${a.sourceDir}\n")
+                        add(File(a.sourceDir), "apps/${a.packageName}/base.apk")
+                        a.splitSourceDirs?.forEachIndexed { i, sp -> add(File(sp), "apps/${a.packageName}/split_$i.apk") }
+                        a.nativeLibraryDir?.let { nd ->
+                            File(nd).listFiles()?.filter { it.name.endsWith(".so") }?.forEach {
+                                add(it, "apps/${a.packageName}/lib/${it.name}")
+                            }
+                        }
+                    }
+
+                    log.append("\n== System-Bibliotheken ==\n")
+                    for (d in listOf("/system/lib", "/system/lib64", "/vendor/lib", "/vendor/lib64")) {
+                        File(d).listFiles()?.filter {
+                            val n = it.name.lowercase(Locale.ROOT)
+                            n.endsWith(".so") && (n.contains("can") || n.contains("mcu") || n.startsWith("libts") || n.contains("uart") || n.contains("forfan"))
+                        }?.sortedBy { it.name }?.forEach {
+                            add(it, "syslib/${d.trim('/').replace('/', '_')}/${it.name}")
+                        }
+                    }
+
+                    log.append("\n== Konfiguration ==\n")
+                    for (f in listOf("/system/build.prop", "/vendor/build.prop", "/system/etc/init")) {
+                        val file = File(f)
+                        if (file.isDirectory) {
+                            file.listFiles()?.filter { it.name.lowercase(Locale.ROOT).let { n -> n.contains("ts") || n.contains("can") || n.contains("mcu") } }
+                                ?.forEach { add(it, "config/init/${it.name}") }
+                        } else add(file, "config/${f.trim('/').replace('/', '_')}")
+                    }
+
+                    zip.putNextEntry(ZipEntry("info.txt"))
+                    zip.write(("Q7 CAN-Lab Export $stamp, Build ${myBuild()}\n\n$log").toByteArray())
+                    zip.closeEntry()
+                }
+                log.append("\nFERTIG: $count Dateien, ${zipFile.length() / 1024 / 1024} MB\n${zipFile.absolutePath}\n")
+            } catch (e: Exception) {
+                log.append("\nFEHLER: $e\n")
+            }
+            show(force = true)
         }
     }
 

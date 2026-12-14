@@ -1,0 +1,403 @@
+package de.feuerholzweber.canlab
+
+import android.Manifest
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Bundle
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.Looper
+import android.os.SystemClock
+import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.BackgroundColorSpan
+import android.text.style.ForegroundColorSpan
+import android.view.View
+import android.view.ViewGroup.LayoutParams.MATCH_PARENT
+import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.WindowManager
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.TextView
+import java.util.concurrent.atomic.AtomicBoolean
+
+class MainActivity : Activity() {
+
+    private val ui = Handler(Looper.getMainLooper())
+    private lateinit var worker: HandlerThread
+    private lateinit var bg: Handler
+    private val prefs by lazy { getSharedPreferences("canlab", MODE_PRIVATE) }
+
+    private lateinit var status: TextView
+    private lateinit var pages: List<View>
+    private var page = 0
+    @Volatile private var resumed = false
+
+    // Live
+    private lateinit var liveLeft: TextView
+    private lateinit var liveRight: TextView
+    private lateinit var hideZero: CheckBox
+    private val last = HashMap<String, Int>()
+    private val changedAt = HashMap<String, Long>()
+
+    // Explorer
+    private val codes = listOf(
+        1 to "1  requestCarAirInfo(String)",
+        2 to "2  Klima-Temp links",
+        3 to "3  Klima-Temp rechts",
+        4 to "4  requestCarDoorInfo",
+        5 to "5  requestCarIllInfo",
+        6 to "6  requestCarBaseInfo",
+        25 to "25 requestCanRecevieData(int)",
+        26 to "26 requestInfo(String,int)"
+    )
+    private lateinit var exCode: Spinner
+    private lateinit var exStr: EditText
+    private lateinit var exInt: EditText
+    private lateinit var exOut: TextView
+
+    // Logger
+    private lateinit var lgInterval: EditText
+    private lateinit var lgArgs25: EditText
+    private lateinit var lgAir: EditText
+    private lateinit var lgMark: EditText
+    private lateinit var lgOut: TextView
+    private lateinit var lgInfo: TextView
+    private val logRefreshPending = AtomicBoolean(false)
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        worker = HandlerThread("canui").also { it.start() }
+        bg = Handler(worker.looper)
+
+        if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 1)
+        }
+        CarLink.connect(this)
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(16, 8, 16, 8)
+        }
+        val bar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        listOf("Live", "Explorer", "Logger").forEachIndexed { i, t ->
+            bar.addView(Button(this).apply {
+                text = t
+                textSize = 18f
+                setOnClickListener { show(i) }
+            })
+        }
+        status = TextView(this).apply { textSize = 14f; setPadding(24, 0, 0, 0) }
+        bar.addView(status)
+        root.addView(bar)
+
+        val frame = FrameLayout(this)
+        pages = listOf(buildLive(), buildExplorer(), buildLogger())
+        pages.forEach { frame.addView(it, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT)) }
+        root.addView(frame, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        setContentView(root)
+
+        LogStore.listener = {
+            if (logRefreshPending.compareAndSet(false, true)) {
+                ui.postDelayed({ logRefreshPending.set(false); refreshLog() }, 300)
+            }
+        }
+        show(0)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumed = true
+        CarLink.connect(this)
+        ui.post(statusTick)
+        if (page == 0) { bg.removeCallbacks(livePoll); bg.post(livePoll) }
+        refreshLog()
+    }
+
+    override fun onPause() {
+        resumed = false
+        bg.removeCallbacks(livePoll)
+        ui.removeCallbacks(statusTick)
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        LogStore.listener = null
+        worker.quitSafely()
+        super.onDestroy()
+    }
+
+    private fun show(i: Int) {
+        page = i
+        pages.forEachIndexed { idx, v -> v.visibility = if (idx == i) View.VISIBLE else View.GONE }
+        bg.removeCallbacks(livePoll)
+        if (i == 0 && resumed) bg.post(livePoll)
+        if (i == 2) refreshLog()
+    }
+
+    private val statusTick = object : Runnable {
+        override fun run() {
+            status.text = "Radio: ${CarLink.status}   ·   Logger: ${if (LoggerService.running) "AN" else "aus"}"
+            if (resumed) ui.postDelayed(this, 1000)
+        }
+    }
+
+    private fun mono(size: Float = 15f) = TextView(this).apply {
+        typeface = Typeface.MONOSPACE
+        textSize = size
+    }
+
+    private fun label(t: String) = TextView(this).apply { text = t; textSize = 15f; setPadding(0, 16, 0, 0) }
+
+    private fun edit(hint: String, value: String, number: Boolean = false) = EditText(this).apply {
+        this.hint = hint
+        setText(value)
+        textSize = 16f
+        setSingleLine(true)
+        if (number) inputType = InputType.TYPE_CLASS_NUMBER
+    }
+
+    // ---------------------------------------------------------------- Live
+
+    private fun buildLive(): View {
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        hideZero = CheckBox(this).apply {
+            text = "Nullwerte ausblenden (geänderte Werte bleiben 5 s gelb markiert)"
+            isChecked = prefs.getBoolean("hideZero", false)
+            setOnCheckedChangeListener { _, c -> prefs.edit().putBoolean("hideZero", c).apply() }
+        }
+        col.addView(hideZero)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        liveLeft = mono()
+        liveRight = mono()
+        row.addView(liveLeft, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        row.addView(liveRight, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        col.addView(ScrollView(this).apply { addView(row) }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        return col
+    }
+
+    private class Row(val text: String, val changed: Boolean, val zero: Boolean, val header: Boolean = false)
+
+    private fun track(key: String, v: Int, now: Long): Boolean {
+        val old = last[key]
+        if (old != null && old != v) changedAt[key] = now
+        last[key] = v
+        return changedAt[key]?.let { now - it < 5000 } ?: false
+    }
+
+    private val livePoll = object : Runnable {
+        override fun run() {
+            if (!resumed || page != 0) return
+            val now = SystemClock.elapsedRealtime()
+            val rows = ArrayList<Row>()
+
+            rows += Row("── Basis (6) ──", false, false, true)
+            val base = CarLink.call(6)
+            val ba = base.arr()
+            if (ba != null) {
+                ba.forEachIndexed { i, v ->
+                    val ch = track("6:$i", v, now)
+                    rows += Row(String.format("%2d %-22s %s", i, BaseInfo.name(i), BaseInfo.fmt(i, v)), ch, v == 0)
+                }
+            } else rows += Row("  ${base.short()}", false, false)
+
+            rows += Row("── Türen (4) ──", false, false, true)
+            val door = CarLink.call(4)
+            val da = door.arr()
+            if (da != null) {
+                da.forEachIndexed { i, v ->
+                    rows += Row(String.format("%2d Tür[%d]%17s %d", i, i, "", v), track("4:$i", v, now), v == 0)
+                }
+            } else rows += Row("  ${door.short()}", false, false)
+
+            rows += Row("── Weitere ──", false, false, true)
+            val air = prefs.getString("air", "") ?: ""
+            val extra = listOf(
+                "5 Beleuchtung" to CarLink.call(5),
+                "2 Klima L" to CarLink.call(2),
+                "3 Klima R" to CarLink.call(3),
+                "1 Klima('$air')" to CarLink.call(1, sArg = air)
+            )
+            for ((name, r) in extra) {
+                val a = r.arr()
+                if (a != null) {
+                    a.forEachIndexed { i, v ->
+                        rows += Row(String.format("%-18s[%d] %d", name, i, v), track("$name:$i", v, now), v == 0)
+                    }
+                } else {
+                    val ch = track("$name:hex", r.payloadHex().hashCode(), now)
+                    rows += Row(String.format("%-18s %s", name, r.short()), ch, r.firstInt == 0)
+                }
+            }
+
+            val hide = hideZero.isChecked
+            val shown = rows.filter { it.header || it.changed || !(hide && it.zero) }
+            val half = (shown.size + 1) / 2
+            val left = render(shown.subList(0, half))
+            val right = render(shown.subList(half, shown.size))
+            ui.post { liveLeft.text = left; liveRight.text = right }
+            bg.postDelayed(this, 300)
+        }
+    }
+
+    private fun render(rows: List<Row>): CharSequence {
+        val sb = SpannableStringBuilder()
+        for (r in rows) {
+            val s = sb.length
+            sb.append(r.text).append('\n')
+            val e = sb.length - 1
+            when {
+                r.header -> sb.setSpan(ForegroundColorSpan(0xFF4FC3F7.toInt()), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                r.changed -> {
+                    sb.setSpan(BackgroundColorSpan(0xFF8A6D00.toInt()), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                    sb.setSpan(ForegroundColorSpan(Color.WHITE), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
+                r.zero -> sb.setSpan(ForegroundColorSpan(Color.GRAY), s, e, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+        return sb
+    }
+
+    // ------------------------------------------------------------ Explorer
+
+    private fun buildExplorer(): View {
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        exCode = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, codes.map { it.second })
+            onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                    val c = codes[pos].first
+                    exStr.isEnabled = c == 1 || c == 26
+                    exInt.isEnabled = c == 25 || c == 26
+                }
+                override fun onNothingSelected(p: AdapterView<*>?) {}
+            }
+        }
+        col.addView(exCode)
+        val args = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        exStr = edit("String-Argument (z. B. GetData)", "")
+        exInt = edit("Int-Argument oder Bereich 0-63", "0")
+        args.addView(exStr, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        args.addView(exInt, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        col.addView(args)
+
+        val btns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btns.addView(Button(this).apply { text = "Ausführen"; setOnClickListener { runOne() } })
+        btns.addView(Button(this).apply { text = "Int-Bereich scannen"; setOnClickListener { runScan() } })
+        btns.addView(Button(this).apply { text = "26: Standard-Schlüssel"; setOnClickListener { runKeys26() } })
+        col.addView(btns)
+
+        exOut = mono(14f).apply { setTextIsSelectable(true) }
+        col.addView(ScrollView(this).apply { addView(exOut) }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        return col
+    }
+
+    private fun selCode() = codes[exCode.selectedItemPosition].first
+
+    private fun runOne() {
+        val c = selCode()
+        val s = if (c == 1 || c == 26) exStr.text.toString() else null
+        val i = if (c == 25 || c == 26) parseArgs(exInt.text.toString()).firstOrNull() ?: 0 else null
+        exOut.text = "läuft …"
+        bg.post {
+            val r = CarLink.call(c, s, i)
+            val head = "Argumente: string=${s ?: "-"} int=${i ?: "-"}\n"
+            ui.post { exOut.text = head + r.describe() }
+        }
+    }
+
+    private fun runScan() {
+        val c = selCode()
+        if (c != 25 && c != 26) { exOut.text = "Bereich scannen geht nur bei 25 und 26."; return }
+        val s = if (c == 26) exStr.text.toString() else null
+        val list = parseArgs(exInt.text.toString())
+        exOut.text = "scanne ${list.size} Werte …"
+        bg.post {
+            val sb = StringBuilder("Scan Transaktion $c  string=${s ?: "-"}\n\n")
+            for (a in list) {
+                val r = CarLink.call(c, s, a)
+                val p = r.payloadHex()
+                sb.append(String.format("%4d: %s  (%d B) %s\n", a, if (r.ok) "ok" else "FEHLER",
+                    r.bytes.size, if (r.ok) (if (p.length > 64) p.take(64) + "…" else p) else r.error))
+            }
+            ui.post { exOut.text = sb.toString() }
+        }
+    }
+
+    private fun runKeys26() {
+        val i = parseArgs(exInt.text.toString()).firstOrNull() ?: 0
+        exOut.text = "läuft …"
+        bg.post {
+            val sb = StringBuilder()
+            for (k in listOf("GetCanFsTp", "GetSubType", "GetData")) {
+                sb.append("=== requestInfo(\"$k\", $i) ===\n")
+                sb.append(CarLink.call(26, k, i).describe()).append("\n")
+            }
+            ui.post { exOut.text = sb.toString() }
+        }
+    }
+
+    // -------------------------------------------------------------- Logger
+
+    private fun buildLogger(): View {
+        val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val cfg = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        lgInterval = edit("Intervall ms", prefs.getString("interval", "200") ?: "200", number = true)
+        lgArgs25 = edit("25: Int-Argumente, z. B. 0-31", prefs.getString("args25", "") ?: "")
+        lgAir = edit("1: String-Argument Klima", prefs.getString("air", "") ?: "")
+        cfg.addView(lgInterval, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        cfg.addView(lgArgs25, LinearLayout.LayoutParams(0, WRAP_CONTENT, 2f))
+        cfg.addView(lgAir, LinearLayout.LayoutParams(0, WRAP_CONTENT, 2f))
+        col.addView(cfg)
+
+        val btns = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        btns.addView(Button(this).apply { text = "Start"; setOnClickListener { startLogger() } })
+        btns.addView(Button(this).apply { text = "Stopp"; setOnClickListener { stopService(Intent(this@MainActivity, LoggerService::class.java)) } })
+        lgMark = edit("Markierung, z. B. Klima links 22 → 23", "")
+        btns.addView(lgMark, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        btns.addView(Button(this).apply {
+            text = "Markieren"
+            setOnClickListener {
+                val t = lgMark.text.toString().ifBlank { "Marke" }
+                LogStore.add("MARKE", t, "", "")
+                lgMark.setText("")
+            }
+        })
+        col.addView(btns)
+
+        lgInfo = TextView(this).apply { textSize = 14f }
+        col.addView(lgInfo)
+        lgOut = mono(13f).apply { setTextIsSelectable(true) }
+        col.addView(ScrollView(this).apply { addView(lgOut) }, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        return col
+    }
+
+    private fun startLogger() {
+        prefs.edit()
+            .putString("interval", lgInterval.text.toString())
+            .putString("args25", lgArgs25.text.toString())
+            .putString("air", lgAir.text.toString())
+            .apply()
+        if (LoggerService.running) stopService(Intent(this, LoggerService::class.java))
+        ui.postDelayed({ startForegroundService(Intent(this, LoggerService::class.java)) }, 300)
+    }
+
+    private fun refreshLog() {
+        if (!::lgOut.isInitialized) return
+        val f = LogStore.file
+        lgInfo.text = if (f != null) "Datei: ${f.absolutePath}" else "Noch keine Aufzeichnung."
+        lgOut.text = LogStore.recent(80).asReversed().joinToString("\n")
+    }
+}

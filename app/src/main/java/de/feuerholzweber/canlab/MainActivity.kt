@@ -465,6 +465,7 @@ class MainActivity : Activity() {
         btns2.addView(Button(this).apply { text = "Logs hochladen"; setOnClickListener { uploadLogs() } })
         btns2.addView(Button(this).apply { text = "Radio-Software exportieren"; setOnClickListener { exportRadio() } })
         btns2.addView(Button(this).apply { text = "Export hochladen"; setOnClickListener { uploadExport() } })
+        btns2.addView(Button(this).apply { text = "Phone Link senden"; setOnClickListener { exportPhoneLink() } })
         col.addView(btns2)
 
         exOut = mono(14f).apply { setTextIsSelectable(true) }
@@ -706,6 +707,76 @@ class MainActivity : Activity() {
                 ui.post { exOut.text = "Upload fehlgeschlagen: ${e.message ?: e}\n\nHat das Radio Internet?" }
             }
         }.start()
+    }
+
+    /**
+     * Packt die Android-Auto-App des Radios („Phone Link“, meist ZLink) und eine Liste
+     * aller installierten Apps in eine ZIP und lädt sie hoch. Nur lesend.
+     */
+    private fun exportPhoneLink() {
+        hideKeyboard()
+        val token = prefs.getString("ghToken", "") ?: ""
+        if (token.isBlank()) { askToken(tokenHelp) { exportPhoneLink() }; return }
+        exOut.text = "Suche Phone Link …"
+        bg.post {
+            val log = StringBuilder()
+            val pm = packageManager
+            val all = pm.getInstalledApplications(0).sortedBy { it.packageName }
+            val keys = listOf("zlink", "phonelink", "phone_link", "carlink", "autolink", "zjinnova", "androidauto", "carplay", "easyconn", "mirror")
+            val hits = all.filter { a ->
+                val p = a.packageName.lowercase(Locale.ROOT)
+                val label = try { pm.getApplicationLabel(a).toString().lowercase(Locale.ROOT) } catch (e: Exception) { "" }
+                keys.any { p.contains(it) } || label.contains("phone link") || label.contains("phonelink") || label.contains("zlink")
+            }
+            val listing = StringBuilder("Installierte Apps (${all.size}):\n")
+            for (a in all) {
+                val label = try { pm.getApplicationLabel(a).toString() } catch (e: Exception) { "?" }
+                val ver = try { pm.getPackageInfo(a.packageName, 0).versionName } catch (e: Exception) { "?" }
+                val sys = (a.flags and ApplicationInfo.FLAG_SYSTEM) != 0
+                listing.append("${a.packageName}\t$label\tv$ver\t${if (sys) "System" else "User"}\t${a.sourceDir}\n")
+            }
+            if (hits.isEmpty()) log.append("Keine Phone-Link-App erkannt – es wird nur die App-Liste gesendet.\n")
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.GERMANY).format(Date())
+            val zipFile = File(cacheDir, "phonelink_$stamp.zip")
+            try {
+                ZipOutputStream(BufferedOutputStream(FileOutputStream(zipFile))).use { zip ->
+                    zip.putNextEntry(ZipEntry("app_liste.txt"))
+                    zip.write(listing.toString().toByteArray())
+                    zip.closeEntry()
+                    for (a in hits) {
+                        val label = try { pm.getApplicationLabel(a).toString() } catch (e: Exception) { "?" }
+                        log.append("# ${a.packageName} „$label“\n")
+                        val files = ArrayList<Pair<File, String>>()
+                        files += File(a.sourceDir) to "apps/${a.packageName}/base.apk"
+                        a.splitSourceDirs?.forEachIndexed { i, sp -> files += File(sp) to "apps/${a.packageName}/split_$i.apk" }
+                        a.nativeLibraryDir?.let { nd ->
+                            File(nd).listFiles()?.filter { it.name.endsWith(".so") }?.forEach { files += it to "apps/${a.packageName}/lib/${it.name}" }
+                        }
+                        for ((f, name) in files) {
+                            if (!f.isFile || !f.canRead()) { log.append("– übersprungen: ${f.path}\n"); continue }
+                            zip.putNextEntry(ZipEntry(name))
+                            f.inputStream().use { it.copyTo(zip) }
+                            zip.closeEntry()
+                            log.append("✓ $name (${f.length() / 1024} kB)\n")
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                ui.post { exOut.text = "$log\nZIP fehlgeschlagen: $e" }
+                return@post
+            }
+            val mb = zipFile.length() / 1024.0 / 1024.0
+            val text = log.toString()
+            ui.post {
+                exOut.text = text
+                AlertDialog.Builder(this)
+                    .setTitle("Phone Link senden")
+                    .setMessage(String.format(Locale.GERMANY, "%s\n%.1f MB hochladen (Entwurf, nur für dich sichtbar)?", text.take(400), mb))
+                    .setPositiveButton("Hochladen") { _, _ -> doUpload(zipFile, token, "phonelink", "Phone Link") }
+                    .setNegativeButton("Abbrechen", null)
+                    .show()
+            }
+        }
     }
 
     private fun compactRanges(v: List<Int>): String {

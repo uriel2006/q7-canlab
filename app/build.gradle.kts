@@ -3,6 +3,9 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// Build-Nummer kommt von GitHub Actions → jede neue APK hat eine höhere Version
+val runNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 1
+
 android {
     namespace = "de.feuerholzweber.canlab"
     compileSdk = 34
@@ -11,13 +14,25 @@ android {
         applicationId = "de.feuerholzweber.canlab"
         minSdk = 28
         targetSdk = 28          // Radio läuft mit Android 9
-        versionCode = 1
-        versionName = "0.1.0"
+        versionCode = runNumber
+        versionName = "0.2.$runNumber"
+    }
+    // Fester Schlüssel, damit sich Updates über die alte Version installieren lassen
+    signingConfigs {
+        create("fest") {
+            storeFile = file("canlab.keystore")
+            storePassword = "canlab"
+            keyAlias = "canlab"
+            keyPassword = "canlab"
+        }
     }
     buildTypes {
-        release {
+        getByName("debug") {
+            signingConfig = signingConfigs.getByName("fest")
+        }
+        getByName("release") {
             isMinifyEnabled = false
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("fest")
         }
     }
     compileOptions {

@@ -2,7 +2,11 @@ package de.feuerholzweber.canlab
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
+import android.net.Uri
+import android.provider.Settings
+import java.io.File
 import android.content.pm.PackageManager
 import android.graphics.Color
 import android.graphics.Typeface
@@ -99,6 +103,12 @@ class MainActivity : Activity() {
                 setOnClickListener { show(i) }
             })
         }
+        bar.addView(Button(this).apply {
+            text = "Update"
+            textSize = 18f
+            setOnClickListener { checkUpdate() }
+            setOnLongClickListener { askToken("Lese-Token für das private GitHub-Repo (leer lassen, wenn das Repo öffentlich ist):"); true }
+        })
         status = TextView(this).apply { textSize = 14f; setPadding(24, 0, 0, 0) }
         bar.addView(status)
         root.addView(bar)
@@ -149,7 +159,7 @@ class MainActivity : Activity() {
 
     private val statusTick = object : Runnable {
         override fun run() {
-            status.text = "Radio: ${CarLink.status}   ·   Logger: ${if (LoggerService.running) "AN" else "aus"}"
+            status.text = "Radio: ${CarLink.status}   ·   Logger: ${if (LoggerService.running) "AN" else "aus"}   ·   Build ${myBuild()}"
             if (resumed) ui.postDelayed(this, 1000)
         }
     }
@@ -167,6 +177,118 @@ class MainActivity : Activity() {
         textSize = 16f
         setSingleLine(true)
         if (number) inputType = InputType.TYPE_CLASS_NUMBER
+    }
+
+    // -------------------------------------------------------------- Update
+
+    private fun myBuild(): Long = try {
+        packageManager.getPackageInfo(packageName, 0).longVersionCode
+    } catch (e: Exception) { 0L }
+
+    private fun showMsg(title: String, msg: String) {
+        AlertDialog.Builder(this).setTitle(title).setMessage(msg).setPositiveButton("OK", null).show()
+    }
+
+    private fun askToken(msg: String) {
+        val et = EditText(this).apply {
+            setText(prefs.getString("ghToken", "") ?: "")
+            hint = "github_pat_…"
+            setSingleLine(true)
+        }
+        AlertDialog.Builder(this)
+            .setTitle("GitHub-Token")
+            .setMessage(msg)
+            .setView(et)
+            .setPositiveButton("Speichern & suchen") { _, _ ->
+                prefs.edit().putString("ghToken", et.text.toString().trim()).apply()
+                checkUpdate()
+            }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    private fun checkUpdate() {
+        val token = prefs.getString("ghToken", "") ?: ""
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Update")
+            .setMessage("Suche neueste Version …")
+            .setNegativeButton("Schließen", null)
+            .show()
+        Thread {
+            try {
+                val r = Updater.latest(token)
+                val mine = myBuild()
+                ui.post {
+                    if (r.build <= mine) {
+                        dlg.setMessage("Du hast schon die neueste Version (Build $mine).")
+                    } else {
+                        dlg.dismiss()
+                        AlertDialog.Builder(this)
+                            .setTitle("Neue Version")
+                            .setMessage("${r.name}\nInstalliert ist Build $mine.\n\nJetzt laden und installieren?")
+                            .setPositiveButton("Installieren") { _, _ -> doUpdate(r, token) }
+                            .setNegativeButton("Abbrechen", null)
+                            .show()
+                    }
+                }
+            } catch (e: Updater.HttpError) {
+                ui.post {
+                    dlg.dismiss()
+                    if (e.code == 404 || e.code == 401 || e.code == 403) {
+                        askToken("GitHub findet kein Release (HTTP ${e.code}).\n" +
+                                "Entweder gibt es noch keins, oder das Repo ist privat – dann hier einmal einen Lese-Token eintragen:")
+                    } else showMsg("Update", e.message ?: "Fehler")
+                }
+            } catch (e: Exception) {
+                ui.post { dlg.setMessage("Fehler: ${e.message ?: e}\n\nHat das Radio Internet?") }
+            }
+        }.start()
+    }
+
+    private fun doUpdate(r: ReleaseInfo, token: String) {
+        val dlg = AlertDialog.Builder(this)
+            .setTitle("Update")
+            .setMessage("Lade …")
+            .setCancelable(false)
+            .show()
+        Thread {
+            try {
+                val f = File(cacheDir, "update.apk")
+                var lastPct = -2
+                Updater.download(r, token, f) { done, total ->
+                    val pct = if (total > 0) (done * 100 / total).toInt() else -1
+                    if (pct != lastPct) {
+                        lastPct = pct
+                        ui.post { dlg.setMessage(if (pct >= 0) "Lade … $pct %" else "Lade … ${done / 1024} kB") }
+                    }
+                }
+                ui.post { dlg.setMessage("Installiere …") }
+                // Mit Root still installieren – dabei wird die App beendet. Sonst Android-Installer.
+                val ok = Updater.rootInstall(f)
+                ui.post {
+                    dlg.dismiss()
+                    if (ok) showMsg("Update", "Installiert. Bitte die App neu öffnen.")
+                    else installViaIntent()
+                }
+            } catch (e: Exception) {
+                ui.post { dlg.dismiss(); showMsg("Update fehlgeschlagen", e.message ?: e.toString()) }
+            }
+        }.start()
+    }
+
+    private fun installViaIntent() {
+        if (!packageManager.canRequestPackageInstalls()) {
+            showMsg("Update", "Bitte im nächsten Fenster „Aus dieser Quelle zulassen“ einschalten, zurückgehen und nochmal auf Update drücken.")
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            } catch (_: Exception) { }
+            return
+        }
+        val uri = Uri.parse("content://$packageName.apk/update.apk")
+        val i = Intent(Intent.ACTION_VIEW)
+            .setDataAndType(uri, "application/vnd.android.package-archive")
+            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        try { startActivity(i) } catch (e: Exception) { showMsg("Update", "Installer nicht gefunden: $e") }
     }
 
     // ---------------------------------------------------------------- Live

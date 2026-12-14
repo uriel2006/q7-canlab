@@ -208,7 +208,7 @@ class MainActivity : Activity() {
         AlertDialog.Builder(this).setTitle(title).setMessage(msg).setPositiveButton("OK", null).show()
     }
 
-    private fun askToken(msg: String) {
+    private fun askToken(msg: String, after: () -> Unit = { checkUpdate() }) {
         val et = EditText(this).apply {
             setText(prefs.getString("ghToken", "") ?: "")
             hint = "github_pat_…"
@@ -220,7 +220,7 @@ class MainActivity : Activity() {
             .setView(et)
             .setPositiveButton("Speichern & suchen") { _, _ ->
                 prefs.edit().putString("ghToken", et.text.toString().trim()).apply()
-                checkUpdate()
+                after()
             }
             .setNegativeButton("Abbrechen", null)
             .show()
@@ -439,6 +439,7 @@ class MainActivity : Activity() {
         btns.addView(Button(this).apply { text = "Int-Bereich scannen"; setOnClickListener { runScan() } })
         btns.addView(Button(this).apply { text = "26: Standard-Schlüssel"; setOnClickListener { runKeys26() } })
         btns.addView(Button(this).apply { text = "Radio-Software exportieren"; setOnClickListener { exportRadio() } })
+        btns.addView(Button(this).apply { text = "Export hochladen"; setOnClickListener { uploadExport() } })
         col.addView(btns)
 
         exOut = mono(14f).apply { setTextIsSelectable(true) }
@@ -576,6 +577,55 @@ class MainActivity : Activity() {
             }
             show(force = true)
         }
+    }
+
+    private val tokenHelp = "Token mit Schreibrecht nur für das Repo q7-canlab:\n" +
+            "github.com → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token\n" +
+            "• Repository access: Only select repositories → q7-canlab\n" +
+            "• Permissions → Contents: Read and write\n" +
+            "Token kopieren und hier einfügen:"
+
+    /** Lädt die neueste radio_export_*.zip als Entwurfs-Release zu GitHub hoch. */
+    private fun uploadExport() {
+        hideKeyboard()
+        val token = prefs.getString("ghToken", "") ?: ""
+        if (token.isBlank()) { askToken(tokenHelp) { uploadExport() }; return }
+        val f = LogStore.pickDir(this).listFiles()
+            ?.filter { it.name.startsWith("radio_export_") && it.name.endsWith(".zip") }
+            ?.maxByOrNull { it.lastModified() }
+        if (f == null) { exOut.text = "Kein Export gefunden – erst „Radio-Software exportieren“ drücken."; return }
+        val mb = f.length() / 1024 / 1024
+        AlertDialog.Builder(this)
+            .setTitle("Export hochladen")
+            .setMessage("${f.name}\n$mb MB über die SIM-Karte hochladen?\n\nZiel: GitHub-Repo q7-canlab als Entwurf (nur für dich sichtbar).")
+            .setPositiveButton("Hochladen") { _, _ -> doUpload(f, token) }
+            .setNegativeButton("Abbrechen", null)
+            .show()
+    }
+
+    private fun doUpload(f: File, token: String) {
+        exOut.text = "Lade hoch …"
+        Thread {
+            var lastPct = -1
+            try {
+                val name = Uploader.upload(f, token) { done, total ->
+                    val pct = if (total > 0) (done * 100 / total).toInt() else 0
+                    if (pct != lastPct) {
+                        lastPct = pct
+                        ui.post { exOut.text = "Lade hoch … $pct %  (${done / 1024 / 1024} von ${total / 1024 / 1024} MB)" }
+                    }
+                }
+                ui.post { exOut.text = "FERTIG hochgeladen: $name\n\nClaude kann die Datei jetzt aus dem Repo holen." }
+            } catch (e: Updater.HttpError) {
+                ui.post {
+                    exOut.text = "Upload fehlgeschlagen: ${e.message}"
+                    if (e.code == 401 || e.code == 403 || e.code == 404)
+                        askToken("Der Token hat keine Schreibrechte (HTTP ${e.code}).\n\n$tokenHelp") { uploadExport() }
+                }
+            } catch (e: Exception) {
+                ui.post { exOut.text = "Upload fehlgeschlagen: ${e.message ?: e}\n\nHat das Radio Internet?" }
+            }
+        }.start()
     }
 
     private fun compactRanges(v: List<Int>): String {

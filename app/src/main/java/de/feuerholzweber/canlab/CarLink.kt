@@ -72,49 +72,52 @@ object CarLink {
     fun call(code: Int, sArg: String? = null, iArg: Int? = null): Reply {
         if (code !in ALLOWED) return Reply.fail(code, "Transaktion $code ist gesperrt")
         val b = binder ?: return Reply.fail(code, "nicht verbunden")
-        val data = Parcel.obtain()
-        val reply = Parcel.obtain()
-        try {
-            data.writeInterfaceToken(DESCRIPTOR)
-            if (sArg != null) data.writeString(sArg)
-            if (iArg != null) data.writeInt(iArg)
-            if (!b.transact(code, data, reply, 0)) return Reply.fail(code, "transact = false")
+        return transactRead(b, DESCRIPTOR, code, sArg, iArg)
+    }
+}
 
-            val bytes = try { reply.marshall() } catch (e: Exception) { ByteArray(0) }
-            reply.setDataPosition(0)
-            val exc = try { reply.readException(); null } catch (e: Exception) { e.toString() }
-            val start = reply.dataPosition()
-            val end = reply.dataSize()
-            val avail = end - start
+/** Gemeinsamer Binder-Aufruf mit Auswertung der Antwort (int, int[], String, Hex). */
+fun transactRead(b: IBinder, descriptor: String, code: Int, sArg: String?, iArg: Int?): Reply {
+    val data = Parcel.obtain()
+    val reply = Parcel.obtain()
+    try {
+        data.writeInterfaceToken(descriptor)
+        if (sArg != null) data.writeString(sArg)
+        if (iArg != null) data.writeInt(iArg)
+        if (!b.transact(code, data, reply, 0)) return Reply.fail(code, "transact = false")
 
-            var firstInt: Int? = null
-            if (avail >= 4) { reply.setDataPosition(start); firstInt = reply.readInt() }
+        val bytes = try { reply.marshall() } catch (e: Exception) { ByteArray(0) }
+        reply.setDataPosition(0)
+        val exc = try { reply.readException(); null } catch (e: Exception) { e.toString() }
+        val start = reply.dataPosition()
+        val end = reply.dataSize()
+        val avail = end - start
 
-            // int[] (Länge + Werte)
-            var ints: IntArray? = null
-            if (avail >= 4) {
-                reply.setDataPosition(start)
-                val n = reply.readInt()
-                if (n in 0..4096 && avail - 4 >= n * 4) ints = IntArray(n) { reply.readInt() }
-            }
+        var firstInt: Int? = null
+        if (avail >= 4) { reply.setDataPosition(start); firstInt = reply.readInt() }
 
-            // String (Länge + UTF-16)
-            var str: String? = null
-            if (avail >= 4) {
-                reply.setDataPosition(start)
-                val n = reply.readInt()
-                if (n in 0..2048 && avail - 4 >= n * 2) {
-                    reply.setDataPosition(start)
-                    str = try { reply.readString() } catch (e: Exception) { null }
-                }
-            }
-            return Reply(code, exc, bytes, start, ints, str, firstInt)
-        } catch (e: Exception) {
-            return Reply.fail(code, e.toString())
-        } finally {
-            data.recycle()
-            reply.recycle()
+        var ints: IntArray? = null
+        if (avail >= 4) {
+            reply.setDataPosition(start)
+            val n = reply.readInt()
+            if (n in 0..4096 && avail - 4 >= n * 4) ints = IntArray(n) { reply.readInt() }
         }
+
+        var str: String? = null
+        if (avail >= 4) {
+            reply.setDataPosition(start)
+            val n = reply.readInt()
+            if (n in 0..2048 && avail - 4 >= n * 2) {
+                reply.setDataPosition(start)
+                str = try { reply.readString() } catch (e: Exception) { null }
+            }
+        }
+        return Reply(code, exc, bytes, start, ints, str, firstInt)
+    } catch (e: Exception) {
+        return Reply.fail(code, e.toString())
+    } finally {
+        data.recycle()
+        reply.recycle()
     }
 }
 

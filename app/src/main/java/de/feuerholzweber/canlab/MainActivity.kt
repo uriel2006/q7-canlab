@@ -100,6 +100,7 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 1)
         }
         CarLink.connect(this)
+        TsCar.connect(this)
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -141,6 +142,7 @@ class MainActivity : Activity() {
         super.onResume()
         resumed = true
         CarLink.connect(this)
+        TsCar.connect(this)
         ui.post(statusTick)
         if (page == 0) { bg.removeCallbacks(livePoll); bg.post(livePoll) }
         refreshLog()
@@ -170,7 +172,7 @@ class MainActivity : Activity() {
 
     private val statusTick = object : Runnable {
         override fun run() {
-            status.text = "Radio: ${CarLink.status}   ·   Logger: ${if (LoggerService.running) "AN" else "aus"}   ·   Build ${myBuild()}"
+            status.text = "Radio: ${CarLink.status} / Car: ${TsCar.status}   ·   Logger: ${if (LoggerService.running) "AN" else "aus"}   ·   Build ${myBuild()}"
             if (resumed) ui.postDelayed(this, 1000)
         }
     }
@@ -353,6 +355,26 @@ class MainActivity : Activity() {
                     rows += Row(String.format("%2d %-22s %s", i, BaseInfo.name(i), BaseInfo.fmt(i, v)), ch, v == 0)
                 }
             } else rows += Row("  ${base.short()}", false, false)
+
+            rows += Row("── Fahrzeug (TsCarService) ──", false, false, true)
+            for ((code, name) in TsCar.SINGLE) {
+                val r = TsCar.call(code)
+                val v = r.firstInt
+                if (!r.ok || v == null) {
+                    rows += Row(String.format("%-24s %s", name, r.error ?: "-"), false, false)
+                } else {
+                    rows += Row(String.format("%-24s %d", name, v), track("car:$code", v, now), v == 0)
+                }
+            }
+            for (code in TsCar.ARRAYS) {
+                val r = TsCar.call(code)
+                val a = r.arr()
+                if (a != null) {
+                    a.forEachIndexed { i, v ->
+                        rows += Row(String.format("%-24s %d", TsCar.names(code, i), v), track("car:$code:$i", v, now), v == 0)
+                    }
+                } else rows += Row("  $code: ${r.short()}", false, false)
+            }
 
             rows += Row("── Türen (4) ──", false, false, true)
             val door = CarLink.call(4)

@@ -95,6 +95,9 @@ class LoggerService : Service() {
         diff("3", CarLink.call(3)) { "[$it]" }
         diff("1", CarLink.call(1, sArg = airArg)) { "[$it]" }
         for (a in args25) diff("25:$a", CarLink.call(25, iArg = a)) { "[$it]" }
+        if (TsCar.binder == null) TsCar.connect(this)
+        for ((code, name) in TsCar.SINGLE) diff("car:$code", TsCar.call(code)) { name }
+        for (code in TsCar.ARRAYS) diff("car:$code", TsCar.call(code)) { TsCar.names(code, it) }
     }
 
     private fun diff(key: String, r: Reply, name: (Int) -> String) {
@@ -118,7 +121,8 @@ class LoggerService : Service() {
             prev[key] = a.copyOf()
         } else {
             val txt = r.printableStr()
-            val hx = txt ?: r.payloadHex()
+            val single = if (r.bytes.size - r.start == 4) r.firstInt?.toString() else null
+            val hx = txt ?: single ?: r.payloadHex()
             val old = prev[key] as? String
             if (old != hx) {
                 LogStore.add(key, if (txt != null) "text" else "roh", old ?: "", hx)

@@ -32,7 +32,7 @@ object LogStore {
         file = f
     }
 
-    private fun pickDir(ctx: Context): File {
+    fun pickDir(ctx: Context): File {
         val granted = ctx.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) ==
                 PackageManager.PERMISSION_GRANTED
         if (granted) {

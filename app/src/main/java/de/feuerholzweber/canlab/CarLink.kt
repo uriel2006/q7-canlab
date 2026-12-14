@@ -132,6 +132,26 @@ class Reply(
     /** int[] nur dann, wenn es sicher ein Array ist (mehr als 1 Element). */
     fun arr(): IntArray? = ints?.takeIf { it.size > 1 }
 
+    /** Text-Antwort (z. B. Klima "20.0℃"), nur wenn sie wie lesbarer Text aussieht. */
+    fun printableStr(): String? = str?.takeIf { it.isNotEmpty() && it.none { c -> c.isISOControl() } }
+
+    /** true, wenn alle Nutzdaten 0 sind (Längenangabe eines Arrays ausgenommen). */
+    fun isAllZero(): Boolean {
+        val a = ints
+        if (a != null) return a.all { it == 0 }
+        val s = minOf(start, bytes.size)
+        return bytes.copyOfRange(s, bytes.size).all { it.toInt() == 0 }
+    }
+
+    /** Kompakte, vollständige Darstellung für Scans und Logs. */
+    fun full(): String {
+        if (!ok) return "FEHLER $error"
+        val a = ints
+        if (a != null && a.size > 1) return if (a.all { it == 0 }) "int[${a.size}] alles 0" else "int[${a.size}] ${a.joinToString(",")}"
+        printableStr()?.let { return "\"$it\"" }
+        return "int=${firstInt ?: "-"} hex=${payloadHex()}"
+    }
+
     fun payloadHex(): String {
         val s = minOf(start, bytes.size)
         return bytes.copyOfRange(s, bytes.size).joinToString("") { "%02x".format(it.toInt() and 0xff) }
@@ -141,6 +161,7 @@ class Reply(
         if (!ok) return "Fehler: $error"
         val a = arr()
         if (a != null) return "int[${a.size}]"
+        printableStr()?.let { return "\"$it\"" }
         val p = payloadHex()
         val fi = firstInt?.let { "$it" } ?: "-"
         return "$fi  [${if (p.length > 40) p.take(40) + "…" else p}]"

@@ -24,6 +24,8 @@ import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
@@ -35,6 +37,9 @@ import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import java.util.concurrent.atomic.AtomicBoolean
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : Activity() {
 
@@ -150,6 +155,7 @@ class MainActivity : Activity() {
     }
 
     private fun show(i: Int) {
+        hideKeyboard()
         page = i
         pages.forEachIndexed { idx, v -> v.visibility = if (idx == i) View.VISIBLE else View.GONE }
         bg.removeCallbacks(livePoll)
@@ -176,7 +182,15 @@ class MainActivity : Activity() {
         setText(value)
         textSize = 16f
         setSingleLine(true)
+        imeOptions = EditorInfo.IME_ACTION_DONE
         if (number) inputType = InputType.TYPE_CLASS_NUMBER
+        setOnEditorActionListener { _, _, _ -> hideKeyboard(); true }
+    }
+
+    private fun hideKeyboard() {
+        val v = currentFocus ?: window.decorView
+        (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager).hideSoftInputFromWindow(v.windowToken, 0)
+        currentFocus?.clearFocus()
     }
 
     // -------------------------------------------------------------- Update
@@ -410,7 +424,7 @@ class MainActivity : Activity() {
         col.addView(exCode)
         val args = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         exStr = edit("String-Argument (z. B. GetData)", "")
-        exInt = edit("Int-Argument oder Bereich 0-63", "0")
+        exInt = edit("Int-Argument oder Bereich, z. B. 0-255", "0-255")
         args.addView(exStr, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         args.addView(exInt, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         col.addView(args)
@@ -429,6 +443,7 @@ class MainActivity : Activity() {
     private fun selCode() = codes[exCode.selectedItemPosition].first
 
     private fun runOne() {
+        hideKeyboard()
         val c = selCode()
         val s = if (c == 1 || c == 26) exStr.text.toString() else null
         val i = if (c == 25 || c == 26) parseArgs(exInt.text.toString()).firstOrNull() ?: 0 else null
@@ -441,24 +456,59 @@ class MainActivity : Activity() {
     }
 
     private fun runScan() {
+        hideKeyboard()
         val c = selCode()
         if (c != 25 && c != 26) { exOut.text = "Bereich scannen geht nur bei 25 und 26."; return }
         val s = if (c == 26) exStr.text.toString() else null
         val list = parseArgs(exInt.text.toString())
         exOut.text = "scanne ${list.size} Werte …"
         bg.post {
-            val sb = StringBuilder("Scan Transaktion $c  string=${s ?: "-"}\n\n")
+            val withData = StringBuilder()
+            val empty = ArrayList<Int>()
+            val errors = StringBuilder()
             for (a in list) {
                 val r = CarLink.call(c, s, a)
-                val p = r.payloadHex()
-                sb.append(String.format("%4d: %s  (%d B) %s\n", a, if (r.ok) "ok" else "FEHLER",
-                    r.bytes.size, if (r.ok) (if (p.length > 64) p.take(64) + "…" else p) else r.error))
+                when {
+                    !r.ok -> errors.append(String.format("%4d: %s\n", a, r.error))
+                    r.isAllZero() -> empty += a
+                    else -> withData.append(String.format("★ %4d: %s\n", a, r.full()))
+                }
             }
+            val sb = StringBuilder()
+            sb.append("Scan Transaktion $c  string=${s ?: "-"}  (${list.size} Werte)\n")
+            sb.append("Mit Daten: ${list.size - empty.size - errors.lines().count { it.isNotBlank() }}  ·  nur Nullen: ${empty.size}\n\n")
+            if (withData.isNotEmpty()) sb.append(withData).append("\n") else sb.append("Keine Nummer liefert Daten ≠ 0.\n\n")
+            if (errors.isNotEmpty()) sb.append("Fehler:\n").append(errors).append("\n")
+            if (empty.isNotEmpty()) sb.append("Nur Nullen: ${compactRanges(empty)}\n")
+            val path = saveText("scan_${c}", sb.toString())
+            sb.append("\nGespeichert: ${path ?: "(Speichern fehlgeschlagen)"}\n")
             ui.post { exOut.text = sb.toString() }
         }
     }
 
+    private fun compactRanges(v: List<Int>): String {
+        if (v.isEmpty()) return ""
+        val out = ArrayList<String>()
+        var a = v[0]
+        var b = v[0]
+        for (x in v.drop(1)) {
+            if (x == b + 1) b = x else { out += if (a == b) "$a" else "$a-$b"; a = x; b = x }
+        }
+        out += if (a == b) "$a" else "$a-$b"
+        return out.joinToString(",")
+    }
+
+    private fun saveText(prefix: String, text: String): String? = try {
+        val dir = LogStore.pickDir(this)
+        dir.mkdirs()
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.GERMANY).format(Date())
+        val f = File(dir, "${prefix}_$stamp.txt")
+        f.writeText(text)
+        f.absolutePath
+    } catch (e: Exception) { null }
+
     private fun runKeys26() {
+        hideKeyboard()
         val i = parseArgs(exInt.text.toString()).firstOrNull() ?: 0
         exOut.text = "läuft …"
         bg.post {
@@ -495,6 +545,7 @@ class MainActivity : Activity() {
                 val t = lgMark.text.toString().ifBlank { "Marke" }
                 LogStore.add("MARKE", t, "", "")
                 lgMark.setText("")
+                hideKeyboard()
             }
         })
         col.addView(btns)
@@ -507,6 +558,7 @@ class MainActivity : Activity() {
     }
 
     private fun startLogger() {
+        hideKeyboard()
         prefs.edit()
             .putString("interval", lgInterval.text.toString())
             .putString("args25", lgArgs25.text.toString())

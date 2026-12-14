@@ -117,10 +117,11 @@ class LoggerService : Service() {
             }
             prev[key] = a.copyOf()
         } else {
-            val hx = r.payloadHex()
+            val txt = r.printableStr()
+            val hx = txt ?: r.payloadHex()
             val old = prev[key] as? String
             if (old != hx) {
-                LogStore.add(key, "roh", old ?: "", hx)
+                LogStore.add(key, if (txt != null) "text" else "roh", old ?: "", hx)
                 prev[key] = hx
             }
         }
